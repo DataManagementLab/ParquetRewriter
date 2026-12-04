@@ -15,7 +15,8 @@ use clap::Parser;
 use log::{info, trace};
 use parquet::{
     arrow::{
-        arrow_reader::ParquetRecordBatchReaderBuilder, arrow_writer::{compute_leaves, get_column_writers}, ArrowSchemaConverter
+        arrow_reader::ParquetRecordBatchReaderBuilder, arrow_writer::compute_leaves, ArrowSchemaConverter,
+        ArrowWriter,
     },
     errors::Result,
     file::{
@@ -105,7 +106,16 @@ fn main() -> Result<()> {
         trace!("Writing row group {}...", rd_recipe.rg_idx);
         let write_start = Instant::now();
         let mut row_group_writer = writer.next_row_group()?;
-        let col_writers = get_column_writers(&parquet_schema, &rd_recipe.rg_props, &arrow_schema)?;
+        // parquet 60 removed `get_column_writers`: column writers now come from an
+        // `ArrowRowGroupWriterFactory`, which takes its properties from a file writer.
+        // A writer on `io::sink()` carries this row group's properties.
+        let (_, factory) = ArrowWriter::try_new(
+            std::io::sink(),
+            arrow_schema.clone(),
+            Some(rd_recipe.rg_props.as_ref().clone()),
+        )?
+        .into_serialized_writer()?;
+        let col_writers = factory.create_column_writers(rd_recipe.rg_idx)?;
 
         let processing_data: Vec<_> = rd_recipe
             .batch
