@@ -1,7 +1,7 @@
-use arrow_array::{ArrayRef, RecordBatch};
+use arrow_array::ArrayRef;
 use arrow_schema::{Field, Schema};
 use parquet::{
-    arrow::arrow_writer::ArrowWriter,
+    arrow::arrow_writer::{compute_leaves, ArrowColumnChunk, ArrowWriter},
     basic::{Compression, Encoding},
     errors::Result,
     file::properties::WriterProperties,
@@ -12,7 +12,7 @@ use std::{collections::HashMap, mem::Discriminant, sync::Arc};
 
 /// The results of analyzing a single column for the best encoding/compression.
 pub struct ColumnOptimizationResult {
-    /// All combinations of encoding and compression and their estimated sizes.
+    /// All combinations of encoding and compression and the size of their column chunk.
     pub all_results: Vec<(Encoding, HashMap<Discriminant<Compression>, usize>)>,
     pub best_encoding: Encoding,
     pub best_compression: Compression,
@@ -32,6 +32,7 @@ pub trait ColumnOptimizer {
         column_array: &ArrayRef,
         applicable_encodings: &[Encoding],
         compressions_to_test: &[Compression],
+        page_row_limit: Option<usize>,
     ) -> Result<ColumnOptimizationResult>;
 }
 
@@ -49,6 +50,7 @@ impl ColumnOptimizer for BruteForceOptimizer {
         column_array: &ArrayRef,
         applicable_encodings: &[Encoding],
         compressions_to_test: &[Compression],
+        page_row_limit: Option<usize>,
     ) -> Result<ColumnOptimizationResult> {
         // --- Full Enumeration ---
         let all_results = enumerate_all_combinations(
@@ -56,6 +58,7 @@ impl ColumnOptimizer for BruteForceOptimizer {
             column_array,
             applicable_encodings,
             compressions_to_test,
+            page_row_limit,
         )?;
 
         // --- Find Best Combination ---
@@ -101,12 +104,14 @@ impl ColumnOptimizer for ThresholdOptimizer {
         column_array: &ArrayRef,
         applicable_encodings: &[Encoding],
         compressions_to_test: &[Compression],
+        page_row_limit: Option<usize>,
     ) -> Result<ColumnOptimizationResult> {
         let all_results = enumerate_all_combinations(
             field,
             column_array,
             applicable_encodings,
             compressions_to_test,
+            page_row_limit,
         )?;
 
         let mut final_candidates = Vec::new();
@@ -217,6 +222,7 @@ impl ColumnOptimizer for LightweightOptimizer {
         column_array: &ArrayRef,
         applicable_encodings: &[Encoding],
         compressions_to_test: &[Compression],
+        page_row_limit: Option<usize>,
     ) -> Result<ColumnOptimizationResult> {
         // The filtering of compressions happens before this function is called.
         // Therefore, its implementation is identical to the BruteForceOptimizer.
@@ -225,6 +231,7 @@ impl ColumnOptimizer for LightweightOptimizer {
             column_array,
             applicable_encodings,
             compressions_to_test,
+            page_row_limit,
         )?;
 
         let ((best_encoding, best_compression), min_size) = all_results
@@ -258,13 +265,14 @@ fn enumerate_all_combinations(
     column_array: &ArrayRef,
     applicable_encodings: &[Encoding],
     compressions_to_test: &[Compression],
+    page_row_limit: Option<usize>,
 ) -> Result<Vec<(Encoding, HashMap<Discriminant<Compression>, usize>)>> {
     let results: Vec<_> = applicable_encodings
             .into_par_iter()
             .map(|&encoding| {
                 let mut compression_sizes = HashMap::new();
                 for &compression in compressions_to_test {
-                    match estimate_column_chunk_size(field, column_array, encoding, compression) {
+                    match estimate_column_chunk_size(field, column_array, encoding, compression, page_row_limit) {
                         Ok(size) => {
                             compression_sizes.insert(std::mem::discriminant(&compression), size);
                         }
@@ -285,19 +293,28 @@ fn enumerate_all_combinations(
     Ok(results)
 }
 
+/// The bytes of the column in the file: its column chunk, without footer or indexes.
 fn estimate_column_chunk_size(
     field: &Field,
     column_array: &ArrayRef,
     encoding: Encoding,
     compression: Compression,
+    page_row_limit: Option<usize>,
 ) -> Result<usize> {
-    // Clone data to be moved into the panic-catching closure.
-    // This is necessary because `catch_unwind` requires the closure to own its data
-    // to be considered safe to run after a potential panic.
-    let field_clone = field.clone();
-    let column_array_clone = column_array.clone();
-    let schema = Arc::new(Schema::new(vec![field_clone]));
-    let column_path = ColumnPath::from(schema.field(0).name().as_str());
+    let chunks = encode_column(field, column_array, encoding, compression, page_row_limit)?;
+    Ok(chunks.iter().map(|c| c.close().metadata.compressed_size() as usize).sum())
+}
+
+/// Writes a column with one encoding and compression into column chunks, one per leaf.
+/// The size of a combination and the output file both come from here.
+pub fn encode_column(
+    field: &Field,
+    column_array: &ArrayRef,
+    encoding: Encoding,
+    compression: Compression,
+    page_row_limit: Option<usize>,
+) -> Result<Vec<ArrowColumnChunk>> {
+    let column_path = ColumnPath::from(field.name().as_str());
 
     let mut props_builder = WriterProperties::builder();
     if encoding == Encoding::RLE_DICTIONARY {
@@ -311,16 +328,20 @@ fn estimate_column_chunk_size(
     }
 
     props_builder = props_builder.set_column_compression(column_path, compression);
-    let props = props_builder.build();
+    if let Some(limit) = page_row_limit {
+        // --page-count: only the row count ends a page.
+        props_builder = props_builder
+            .set_data_page_row_count_limit(limit)
+            .set_data_page_size_limit(usize::MAX);
+    }
 
-    let mut buffer = Vec::new();
-    let mut writer = ArrowWriter::try_new(&mut buffer, schema.clone(), Some(props))?;
-    let batch_to_write =
-        RecordBatch::try_from_iter(vec![(schema.field(0).name().as_str(), column_array_clone)])?;
-
-    // The write and close calls can panic with unsupported codecs.
-    writer.write(&batch_to_write)?;
-    writer.close()?;
-
-    Ok(buffer.len())
+    // Column writers come from a file writer, which gives them their properties.
+    let schema = Arc::new(Schema::new(vec![field.clone()]));
+    let (_, factory) = ArrowWriter::try_new(std::io::sink(), schema, Some(props_builder.build()))?
+        .into_serialized_writer()?;
+    let mut writers = factory.create_column_writers(0)?;
+    for (writer, leaf) in writers.iter_mut().zip(compute_leaves(field, column_array)?) {
+        writer.write(&leaf)?;
+    }
+    writers.into_iter().map(|w| w.close()).collect()
 }

@@ -1,23 +1,22 @@
 use crate::{
     cli::{parse_size_string, Args, EncodingListBuilder},
-    optimizer::ColumnOptimizer,
+    optimizer::{encode_column, ColumnOptimizer},
     reporting::RowGroupReport,
 };
 use arrow_array::RecordBatch;
 use arrow_schema::Schema;
 use log::{info, trace};
 use parquet::{
-    arrow::arrow_reader::{ParquetRecordBatchReaderBuilder, RowSelection, RowSelector},
+    arrow::{
+        arrow_reader::{ParquetRecordBatchReaderBuilder, RowSelection, RowSelector},
+        arrow_writer::ArrowColumnChunk,
+    },
     basic::{Compression, Encoding, Type},
     errors::Result,
-    file::{
-        metadata::{ColumnChunkMetaData, ParquetMetaData},
-        properties::{EnabledStatistics, WriterProperties},
-    },
-    schema::types::ColumnPath,
+    file::metadata::{ColumnChunkMetaData, ParquetMetaData},
 };
 use rayon::prelude::*;
-use std::{fs::File, path::Path, sync::Arc};
+use std::{fs::File, path::Path};
 
 
 /// Holds the optimal configuration for a single column.
@@ -202,6 +201,7 @@ fn determine_row_group_count(
                         col_array,
                         &encodings,
                         compressions_to_test,
+                        None,
                     )?;
                     estimated_rg_size += optim_result.min_size;
                 }
@@ -357,8 +357,8 @@ fn plan_row_groups(
 /// A struct to hold the results of processing a single row group in a worker thread.
 pub struct RowGroupRecipe {
     pub rg_idx: usize,
-    pub batch: RecordBatch,
-    pub rg_props: Arc<WriterProperties>,
+    /// The column chunks of the row group, as they go into the file.
+    pub chunks: Vec<ArrowColumnChunk>,
 }
 
 /// Takes row group plans and processes them in parallel to produce optimized
@@ -562,6 +562,7 @@ fn find_best_column_configs(
     compressions_to_test: &[Compression],
     optimizer: &(dyn ColumnOptimizer + Send + Sync),
     encoding_builder: &EncodingListBuilder,
+    page_row_limit: Option<usize>,
 ) -> Result<(Vec<ColumnConfig>, RowGroupReport)> {
     let mut report = RowGroupReport::new(rg_idx);
 
@@ -597,6 +598,7 @@ fn find_best_column_configs(
                     column_array,
                     &applicable_encodings,
                     compressions_to_test,
+                    page_row_limit,
                 )?;
 
                 Ok(optim_result)
@@ -639,8 +641,8 @@ fn calculate_page_row_limit(
     Some((total_rows + target_page_count - 1) / target_page_count)
 }
 
-/// Processes a single row group: reads it, finds the best encoding for each
-/// column, and returns the processed data and optimal properties.
+/// Processes a single row group: finds the best encoding for each column,
+/// and returns the column chunks written with it.
 pub fn create_rg_recipe(
     rg_idx: usize,
     batch: RecordBatch,
@@ -651,7 +653,8 @@ pub fn create_rg_recipe(
     optimizer: &(dyn ColumnOptimizer + Send + Sync),
     encoding_builder: &EncodingListBuilder,
 ) -> Result<(RowGroupRecipe, RowGroupReport)> {
-    
+    let page_row_limit = calculate_page_row_limit(batch.num_rows(), page_count);
+
     // --- Find Best Configurations ---
     let (best_configs, report) = find_best_column_configs(
         rg_idx,
@@ -661,44 +664,26 @@ pub fn create_rg_recipe(
         compressions_to_test,
         optimizer,
         encoding_builder,
+        page_row_limit,
     )?;
 
-    // --- Property Building ---
-    let mut props_builder = WriterProperties::builder();
+    // --- Write Each Column With Its Best Configuration ---
+    let chunks = best_configs
+        .par_iter()
+        .enumerate()
+        .map(|(col_idx, config)| {
+            encode_column(
+                arrow_schema.field(col_idx),
+                batch.column(col_idx),
+                config.encoding,
+                config.compression,
+                page_row_limit,
+            )
+        })
+        .collect::<Result<Vec<_>>>()?
+        .into_iter()
+        .flatten()
+        .collect();
 
-    // Calculate and set the data page row count limit if specified.
-    if let Some(limit) = calculate_page_row_limit(batch.num_rows(), page_count) {
-        props_builder = props_builder.set_data_page_row_count_limit(limit).set_data_page_size_limit(1 * 1024 * 1024 * 1024); // large page size to 1GB magic fix number
-    }
-
-    for (col_idx, config) in best_configs.iter().enumerate() {
-        let field = arrow_schema.field(col_idx);
-        let path = ColumnPath::from(field.name().as_str());
-
-        props_builder = props_builder.set_column_statistics_enabled(path.clone(), EnabledStatistics::Page);
-        // props_builder = props_builder.set_offset_index_disabled(true);
-
-        if config.encoding == Encoding::RLE_DICTIONARY {
-            props_builder = props_builder
-                .set_column_dictionary_enabled(path.clone(), true)
-                .set_dictionary_page_size_limit(usize::MAX);
-        } else {
-            props_builder = props_builder
-                .set_column_dictionary_enabled(path.clone(), false)
-                .set_column_encoding(path.clone(), config.encoding);
-        }
-        // TODO: data_page_size_limit cli?
-        props_builder = props_builder
-            .set_column_compression(path, config.compression)
-            .set_data_page_size_limit(usize::MAX);
-    }
-    let rg_props = Arc::new(props_builder.build());
-
-    let recipe = RowGroupRecipe {
-        rg_idx,
-        batch,
-        rg_props,
-    };
-
-    Ok((recipe, report))
+    Ok((RowGroupRecipe { rg_idx, chunks }, report))
 }

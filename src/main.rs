@@ -14,17 +14,13 @@ use crate::{
 use clap::Parser;
 use log::{info, trace};
 use parquet::{
-    arrow::{
-        arrow_reader::ParquetRecordBatchReaderBuilder, arrow_writer::compute_leaves, ArrowSchemaConverter,
-        ArrowWriter,
-    },
+    arrow::{arrow_reader::ParquetRecordBatchReaderBuilder, ArrowSchemaConverter},
     errors::Result,
     file::{
         properties::{WriterProperties, WriterVersion},
         writer::SerializedFileWriter,
     },
 };
-use rayon::prelude::*;
 use std::{
     fs::File,
     sync::Arc,
@@ -67,7 +63,7 @@ fn main() -> Result<()> {
 
     // === 2. Parallel Processing of Row Groups ===
     let parallel_start = Instant::now();
-    let (rd_recipes, reports) = generate_recipes_from_plan(
+    let (mut rd_recipes, reports) = generate_recipes_from_plan(
         &args,
         rg_plans_option,
         &file_metadata,
@@ -102,41 +98,12 @@ fn main() -> Result<()> {
     let mut writer = SerializedFileWriter::new(output_file, root_schema, Arc::new(base_props))?;
 
     info!("Writing optimized Parquet file...");
-    for rd_recipe in rd_recipes.iter() {
+    for rd_recipe in rd_recipes.iter_mut() {
         trace!("Writing row group {}...", rd_recipe.rg_idx);
         let write_start = Instant::now();
         let mut row_group_writer = writer.next_row_group()?;
-        // parquet 60 removed `get_column_writers`: column writers now come from an
-        // `ArrowRowGroupWriterFactory`, which takes its properties from a file writer.
-        // A writer on `io::sink()` carries this row group's properties.
-        let (_, factory) = ArrowWriter::try_new(
-            std::io::sink(),
-            arrow_schema.clone(),
-            Some(rd_recipe.rg_props.as_ref().clone()),
-        )?
-        .into_serialized_writer()?;
-        let col_writers = factory.create_column_writers(rd_recipe.rg_idx)?;
-
-        let processing_data: Vec<_> = rd_recipe
-            .batch
-            .columns()
-            .iter()
-            .zip(arrow_schema.fields().iter())
-            .zip(col_writers.into_iter())
-            .collect();
-
-        let chunks: Result<Vec<_>> = processing_data
-            .into_par_iter()
-            .map(|((column_array, field), mut col_writer)| {
-                let leaves = compute_leaves(field, column_array)?;
-                for leaf in leaves {
-                    col_writer.write(&leaf)?;
-                }
-                col_writer.close()
-            })
-            .collect();
-
-        for chunk in chunks? {
+        // The chunks were written when their configuration was chosen.
+        for chunk in rd_recipe.chunks.drain(..) {
             chunk.append_to_row_group(&mut row_group_writer)?;
         }
 
